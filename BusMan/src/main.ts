@@ -46,6 +46,22 @@ script.type = "text/javascript";
 script.src = `https://api.map.baidu.com/getscript?v=3.0&ak=${API_KEY}`;
 document.body.appendChild(script);
 
+// Distinct colors are cycled per route, so overlapping routes can be told
+// apart statically. After the palette wraps, routes alternate between solid
+// and dashed strokes for an extra distinguishing factor.
+const ROUTE_COLORS = [
+  "#d63031", // red
+  "#0984da", // blue
+  "#00b945", // green
+  "#e16c2b", // orange
+  "#6c5fc7", // purple
+  "#fdcb6e", // yellow
+  "#e84393", // pink
+  "#00cec9", // cyan
+  "#636e72", // gray
+  "#a29bfe", // lavender
+];
+
 // ── Route label manager ──────────────────────────────────────────
 //
 // Design: bus-route text labels with overlap avoidance
@@ -81,9 +97,20 @@ document.body.appendChild(script);
 // Adds text labels on polylines. Labels adapt to zoom level and
 // only show when at least part of the route is in the current viewport.
 class RouteLabelManager {
-  private entries: Array<{ name: string; polyline: any; label: any; bdPoints: any[] }> = [];
+  private entries: Array<{
+    name: string;
+    polyline: any;
+    halo: any;
+    label: any;
+    bdPoints: any[];
+    baseColor: string;
+    baseWeight: number;
+    zIndex: number;
+  }> = [];
   private map: any;
   private minZoomForLabel = 13;
+  /** 当前悬停高亮的线路下标，null 表示没有 */
+  private highlightedIndex: number | null = null;
 
   constructor(map: any) {
     this.map = map;
@@ -94,10 +121,27 @@ class RouteLabelManager {
 
   /** Add a named route -- draws polyline and its text label. */
   addRoute(name: string, points: Array<any>) {
+    const index = this.entries.length;
+    // 每条线轮换使用不同颜色；颜色用完一轮后改用虚线，进一步提高可区分度
+    const color = ROUTE_COLORS[index % ROUTE_COLORS.length];
+    const dashed = Math.floor(index / ROUTE_COLORS.length) % 2 === 1;
+    const lineStyle = dashed ? "dashed" : "solid";
+    const baseWeight = 5;
+
+    // 白色“光晕”底边 + 彩色主线：重合路段也能看清每条线路的走向
+    const halo = new BMap.Polyline(points, {
+      strokeColor: "#ffffff",
+      strokeWeight: baseWeight + 4,
+      strokeOpacity: 0.9,
+      strokeStyle: lineStyle,
+    });
+    this.map.addOverlay(halo);
+
     const polyline = new BMap.Polyline(points, {
-      strokeColor: "blue",
-      strokeWeight: 2,
-      strokeOpacity: 0.5,
+      strokeColor: color,
+      strokeWeight: baseWeight,
+      strokeOpacity: 0.9,
+      strokeStyle: lineStyle,
     });
     this.map.addOverlay(polyline);
 
@@ -109,20 +153,64 @@ class RouteLabelManager {
       offset: new BMap.Size(0, 0),
     });
     label.setStyle({
-      color: "#d84c29",
+      color,
       fontSize: "13px",
       fontWeight: "bold",
-      backgroundColor: "rgba(255,255,255,0.85)",
-      border: "1px solid #d84c29",
+      backgroundColor: "rgba(255,255,255,0.92)",
+      border: `1px solid ${color}`,
       borderRadius: "3px",
       padding: "2px 6px",
-      whiteSpace: "nowrap",
-      boxShadow: "0 1px 3px rgba(0,0,0,0.2)",
+      boxShadow: "0 1px 3px rgba(0,0,0,0.3)",
+      cursor: "pointer",
     });
+    // 鼠标移到线路名牌上时，把这条线路“凸”出来；移开时恢复
+    label.addEventListener("mouseover", () => this.highlightRoute(index, true));
+    label.addEventListener("mouseout", () => this.highlightRoute(index, false));
     label.hide();
     this.map.addOverlay(label);
 
-    this.entries.push({ name, polyline, label, bdPoints: points });
+    this.entries.push({
+      name,
+      polyline,
+      halo,
+      label,
+      bdPoints: points,
+      baseColor: color,
+      baseWeight,
+      zIndex: 10 + index * 2,
+    });
+  }
+
+  /** 悬停在线路名牌上时高亮对应线路：加粗、提升层级、其余线路淡出；移开恢复 */
+  highlightRoute(index: number, isOn: boolean) {
+    this.highlightedIndex = isOn ? index : null;
+    this.refreshHighlight();
+  }
+
+  /** 把当前高亮状态同步到所有线路的显示样式上 */
+  private refreshHighlight() {
+    const isDimming = this.highlightedIndex !== null;
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      const isHighlighted = i === this.highlightedIndex;
+      if (isHighlighted) {
+        // BMap.Polyline 不提供 setZIndex()，这里改为“移除后重新添加”让该线路绘制在最上层
+        this.moveRouteToTop(entry);
+        entry.polyline.setStrokeWeight(entry.baseWeight + 4);
+        entry.polyline.setStrokeOpacity(1);
+        entry.halo.setStrokeOpacity(0.95);
+      } else {
+        entry.polyline.setStrokeWeight(entry.baseWeight);
+        if (isDimming) {
+          // 有线路被高亮时，其余线路淡出，让高亮线路从重合段里凸显出来
+          entry.polyline.setStrokeOpacity(0.2);
+          entry.halo.setStrokeOpacity(0.3);
+        } else {
+          entry.polyline.setStrokeOpacity(0.9);
+          entry.halo.setStrokeOpacity(0.9);
+        }
+      }
+    }
   }
 
   /**
@@ -130,6 +218,9 @@ class RouteLabelManager {
    * multiple candidates along each route, with vertical offset fallback.
    */
   updateAll() {
+    // 任何一次地图状态变化都先重放当前高亮，保证高亮状态不丢失
+    this.refreshHighlight();
+
     const zoom = this.map.getZoom();
     const bounds = this.map.getBounds();
 
@@ -262,13 +353,27 @@ class RouteLabelManager {
     }
   }
 
+  /** BMap.Polyline 不提供 setZIndex()，通过重绘让某条线路置顶显示 */
+  private moveRouteToTop(entry: any) {
+    const map = this.map;
+    if (!map) return;
+    map.removeOverlay(entry.halo);
+    map.removeOverlay(entry.polyline);
+    map.removeOverlay(entry.label);
+    map.addOverlay(entry.halo);
+    map.addOverlay(entry.polyline);
+    map.addOverlay(entry.label);
+  }
+
   /** Remove all managed overlays. */
   clearAll() {
     for (const entry of this.entries) {
+      this.map.removeOverlay(entry.halo);
       this.map.removeOverlay(entry.polyline);
       this.map.removeOverlay(entry.label);
     }
     this.entries = [];
+    this.highlightedIndex = null;
   }
 }
 
