@@ -20,6 +20,4 @@ Run `npm run tauri dev` to debug this project.
 
 Notify user when loading done.
 
-Use different colors for different routes.
-
 ...
