@@ -110,13 +110,22 @@ class RouteLabelManager {
   private map: any;
   private minZoomForLabel = 13;
   /** 当前悬停高亮的线路下标，null 表示没有 */
-  private highlightedIndex: number | null = null;
+  private hoveredIndex: number | null = null;
+
+  /** 当前点击聚焦的线路下标，null 表示未聚焦 */
+  private focusedIndex: number | null = null;
+
+  /** 点击（名牌）后抑制一次地图 click，避免立即退出聚焦 */
+  private suppressNextMapClick = false;
+
 
   constructor(map: any) {
     this.map = map;
     map.addEventListener("dragend", () => this.updateAll());
     map.addEventListener("zoomend", () => this.updateAll());
     map.addEventListener("moveend", () => this.updateAll());
+    // 点击地图空白处退出聚焦状态
+    map.addEventListener("click", () => this.handleMapClick());
   }
 
   /** Add a named route -- draws polyline and its text label. */
@@ -164,8 +173,10 @@ class RouteLabelManager {
       cursor: "pointer",
     });
     // 鼠标移到线路名牌上时，把这条线路“凸”出来；移开时恢复
-    label.addEventListener("mouseover", () => this.highlightRoute(index, true));
-    label.addEventListener("mouseout", () => this.highlightRoute(index, false));
+    label.addEventListener("mouseover", () => this.hoverRoute(index, true));
+    label.addEventListener("mouseout", () => this.hoverRoute(index, false));
+    // 点击名牌：进入/退出聚焦状态
+    label.addEventListener("click", () => this.focusRoute(index));
     label.hide();
     this.map.addOverlay(label);
 
@@ -181,20 +192,56 @@ class RouteLabelManager {
     });
   }
 
-  /** 悬停在线路名牌上时高亮对应线路：加粗、提升层级、其余线路淡出；移开恢复 */
-  highlightRoute(index: number, isOn: boolean) {
-    this.highlightedIndex = isOn ? index : null;
-    this.refreshHighlight();
+  /** 鼠标悬停名牌时：只调整线条样式，不动名牌（不会丢失 mouseout）。 */
+  hoverRoute(index: number, isOn: boolean) {
+    this.hoveredIndex = isOn ? index : null;
+    this.applyLineStyles();
   }
 
-  /** 把当前高亮状态同步到所有线路的显示样式上 */
-  private refreshHighlight() {
-    const isDimming = this.highlightedIndex !== null;
+  /** 点击名牌：切换聚焦状态。聚焦时仅保留当前名牌。 */
+  focusRoute(index: number) {
+    this.suppressNextMapClick = true;
+    setTimeout(() => { this.suppressNextMapClick = false; }, 0);
+    this.focusedIndex = this.focusedIndex === index ? null : index;
+    this.applyLineStyles();
+    this.applyLabelVisibility();
+  }
+
+  /** 点击地图空白处时由地图的 click 事件调用：退出聚焦。 */
+  handleMapClick() {
+    if (this.suppressNextMapClick) {
+      this.suppressNextMapClick = false;
+      return;
+    }
+    if (this.focusedIndex === null) return;
+    this.focusedIndex = null;
+    this.applyLineStyles();
+    this.applyLabelVisibility();
+    this.updateAll();
+  }
+
+  /** 按照当前聚焦状态显示/隐藏名牌。 */
+  private applyLabelVisibility() {
+    for (let i = 0; i < this.entries.length; i++) {
+      try {
+        if (this.focusedIndex === null || i === this.focusedIndex) {
+          this.entries[i].label.show();
+        } else {
+          this.entries[i].label.hide();
+        }
+      } catch (_) { /* ignore per-label errors */ }
+    }
+  }
+
+  /** 把当前悬停/聚焦状态同步到所有线路上 */
+  private applyLineStyles() {
+    const activeIndex = this.focusedIndex !== null ? this.focusedIndex : this.hoveredIndex;
+    const isDimming = activeIndex !== null;
     for (let i = 0; i < this.entries.length; i++) {
       const entry = this.entries[i];
-      const isHighlighted = i === this.highlightedIndex;
-      if (isHighlighted) {
-        // BMap.Polyline 不提供 setZIndex()，这里改为“移除后重新添加”让该线路绘制在最上层
+      const isActive = i === activeIndex;
+      if (isActive) {
+        // BMap.Polyline 不提供 setZIndex()，这里通过“移除后重新添加”让它绘制在最上层
         this.moveRouteToTop(entry);
         entry.polyline.setStrokeWeight(entry.baseWeight + 4);
         entry.polyline.setStrokeOpacity(1);
@@ -202,7 +249,7 @@ class RouteLabelManager {
       } else {
         entry.polyline.setStrokeWeight(entry.baseWeight);
         if (isDimming) {
-          // 有线路被高亮时，其余线路淡出，让高亮线路从重合段里凸显出来
+          // 有线路被高亮时，其余线路淡出
           entry.polyline.setStrokeOpacity(0.2);
           entry.halo.setStrokeOpacity(0.3);
         } else {
@@ -212,14 +259,13 @@ class RouteLabelManager {
       }
     }
   }
-
   /**
    * Re-evaluate all labels: pick collision-free positions from
    * multiple candidates along each route, with vertical offset fallback.
    */
   updateAll() {
     // 任何一次地图状态变化都先重放当前高亮，保证高亮状态不丢失
-    this.refreshHighlight();
+    this.applyLineStyles();
 
     const zoom = this.map.getZoom();
     const bounds = this.map.getBounds();
@@ -351,6 +397,9 @@ class RouteLabelManager {
         });
       }
     }
+
+    // 聚焦状态下，仅保留当前名牌
+    this.applyLabelVisibility();
   }
 
   /** BMap.Polyline 不提供 setZIndex()，通过重绘让某条线路置顶显示 */
@@ -359,10 +408,8 @@ class RouteLabelManager {
     if (!map) return;
     map.removeOverlay(entry.halo);
     map.removeOverlay(entry.polyline);
-    map.removeOverlay(entry.label);
     map.addOverlay(entry.halo);
     map.addOverlay(entry.polyline);
-    map.addOverlay(entry.label);
   }
 
   /** Remove all managed overlays. */
@@ -373,7 +420,9 @@ class RouteLabelManager {
       this.map.removeOverlay(entry.label);
     }
     this.entries = [];
-    this.highlightedIndex = null;
+    this.hoveredIndex = null;
+    this.focusedIndex = null;
+    this.suppressNextMapClick = false;
   }
 }
 
